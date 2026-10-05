@@ -14,7 +14,7 @@ version=$2
 plugins=(sandbox-driver-host sandbox-driver-docker sandbox-driver-daytona sandbox-driver-aca)
 
 case "$target" in
-  aarch64-apple-darwin | x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu) ;;
+  aarch64-apple-darwin | x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu | x86_64-unknown-linux-musl) ;;
   *)
     echo "Unsupported release target: $target" >&2
     exit 2
@@ -36,16 +36,31 @@ case "$version" in
 esac
 
 host_target=$(rustc -vV | sed -n 's/^host: //p')
-if [[ "$host_target" != "$target" ]]; then
-  echo "Release target $target must be built on its native $target runner; host is $host_target" >&2
-  exit 1
-fi
 
-cargo build --locked --release --target "$target" \
-  --package sandbox-driver-host \
-  --package sandbox-driver-docker \
-  --package sandbox-driver-daytona \
-  --package sandbox-driver-aca
+# `*-linux-musl` is a cross-libc build of the same architecture: build it with
+# cargo-zigbuild from the native gnu runner. The published fabro image is
+# alpine/musl, so its out-of-process sandbox-driver plugins must be static musl
+# binaries. Every other target is built natively on its own runner.
+case "$target" in
+  *-linux-musl)
+    cargo zigbuild --locked --release --target "$target" \
+      --package sandbox-driver-host \
+      --package sandbox-driver-docker \
+      --package sandbox-driver-daytona \
+      --package sandbox-driver-aca
+    ;;
+  *)
+    if [[ "$host_target" != "$target" ]]; then
+      echo "Release target $target must be built on its native $target runner; host is $host_target" >&2
+      exit 1
+    fi
+    cargo build --locked --release --target "$target" \
+      --package sandbox-driver-host \
+      --package sandbox-driver-docker \
+      --package sandbox-driver-daytona \
+      --package sandbox-driver-aca
+    ;;
+esac
 
 output_dir=dist-release
 staging_dir=$(mktemp -d)

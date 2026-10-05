@@ -23,6 +23,12 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+          # Static musl build for the alpine/musl fabro image's out-of-process
+          # plugins. Cross-built with cargo-zigbuild on the x86_64 gnu runner.
+          # NOTE: not yet validated by a real CI run — review the first release
+          # tag that includes it (fail-fast:false keeps it from blocking others).
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
     steps:
       - name: Check out repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -35,6 +41,20 @@ jobs:
           version: 2026.6.11
           install_args: --locked --jobs=1
           cache: false
+
+      # musl is cross-built with cargo-zigbuild. Installed here (NOT via
+      # mise.toml) so the existing `--locked` tool install for the three proven
+      # targets stays untouched. NOTE: this path is not yet validated by a real
+      # CI run — the mise-managed Rust toolchain vs `rustup target add` may need
+      # reconciling on the first release tag that includes musl. Until then the
+      # musl artifact is produced locally (`bin/build-release x86_64-unknown-linux-musl`,
+      # which uses zigbuild) and attached to the release by hand.
+      - name: Set up musl cross-build
+        if: endsWith(matrix.target, '-linux-musl')
+        run: |
+          rustup target add "${{ matrix.target }}"
+          python3 -m pip install --user ziglang
+          cargo install --locked cargo-zigbuild@0.20.0
 
       - name: Build release archive
         env:
