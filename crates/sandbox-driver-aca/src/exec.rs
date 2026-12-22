@@ -18,22 +18,46 @@
 //! (`sandbox-driver-protocol/src/server/exec.rs`), so a provider that
 //! rejects their mere presence (as this crate used to) rejects every
 //! streaming exec fabro sends.
+//!
+//! **Detached execution.** ACA's `executeShellCommand` kills a command
+//! server-side after 600 s (observed: exit 137 at exactly 600.0 s, with
+//! fabro asking for 45 min), so a single blocking call cannot honour a
+//! longer [`ExecSpec::timeout`]. Every exec therefore starts the command
+//! detached (`nohup setsid`) with its stdout/stderr/exit code redirected to
+//! files under `/tmp/.aca-exec/<job>/`, and the same call then waits up to
+//! [`WAIT_WINDOW_SECS`] for it — so a short command still costs exactly one
+//! round trip. A command still running when the window closes makes the
+//! call print a per-job random sentinel instead; [`AcaExec::exec_once`] then
+//! re-polls with further bounded wait calls until the command finishes or
+//! this crate's own timeout/term/kill fires. On completion the wait call
+//! prints the real stdout/stderr, exits with the command's exit code and
+//! removes the job dir. Cancellation now also signals the detached process
+//! group (best effort) instead of leaving an orphan behind.
 
 use std::collections::BTreeMap;
 use std::future;
+use std::process;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use sandbox_driver::{
     Capability, Error, Exec, ExecControls, ExecResult, ExecSpec, ExecStreamingResult,
     OutputCaptureBuffer, OutputStream, Result, Termination, run_with_stop_grace,
 };
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout as with_timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::{AcaClient, aca_error};
 use crate::fs::abspath;
+
+/// How long one ACA exec call waits for a detached command before handing
+/// back the pending sentinel — well under ACA's 600 s server-side cap.
+pub(crate) const WAIT_WINDOW_SECS: u64 = 480;
+
+/// Upper bound on the best-effort cleanup call made after a cancellation.
+const KILL_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Command execution against one ACA sandbox.
 ///
@@ -106,14 +130,49 @@ impl AcaExec {
             &merged,
         );
 
+        let job = Job::new();
         let started = Instant::now();
-        let call = self.client.exec(&self.sandbox_id, &cmd);
+        let call = async {
+            let mut resp = self
+                .client
+                .exec(&self.sandbox_id, &job.launch_script(&cmd))
+                .await?;
+            while job.is_pending(&resp.stdout, &resp.stderr) {
+                resp = self
+                    .client
+                    .exec(&self.sandbox_id, &job.wait_script())
+                    .await?;
+            }
+            Ok(resp)
+        };
         let term = cancelled(controls.term.as_ref());
         let kill = cancelled(controls.kill.as_ref());
         let timeout = sleep_or_never(spec.timeout);
 
-        tokio::select! {
-            res = call => {
+        let outcome = tokio::select! {
+            res = call => Ok(res),
+            () = term => Err(Termination::Cancelled),
+            () = kill => Err(Termination::Killed),
+            () = timeout => Err(Termination::TimedOut),
+        };
+
+        match outcome {
+            Err(termination) => {
+                let signal = if termination == Termination::Killed {
+                    "KILL"
+                } else {
+                    "TERM"
+                };
+                // Best effort: the command may already be gone, and a
+                // failing cleanup must not mask the termination we report.
+                let _ = with_timeout(
+                    KILL_CALL_TIMEOUT,
+                    self.client.exec(&self.sandbox_id, &job.kill_script(signal)),
+                )
+                .await;
+                Ok(cancelled_result(termination, started.elapsed()))
+            }
+            Ok(res) => {
                 let resp = res.map_err(aca_error)?;
 
                 // ACA hands back the whole buffer at once (no chunked
@@ -150,10 +209,12 @@ impl AcaExec {
                 stderr_buffer.push(&stderr);
                 let (stderr, stderr_capture) = stderr_buffer.into_parts();
 
+                // Wall time across every launch/wait call, not just the
+                // last one (`resp.execution_time_ms`).
                 let mut result = ExecResult::from_shell_status(
                     Termination::Exited,
                     Some(resp.exit_code),
-                    Duration::from_millis(resp.execution_time_ms),
+                    started.elapsed(),
                 );
                 result.stdout = stdout;
                 result.stderr = stderr;
@@ -164,10 +225,86 @@ impl AcaExec {
                 streaming.stderr_capture = stderr_capture;
                 Ok(streaming)
             }
-            () = term => Ok(cancelled_result(Termination::Cancelled, started.elapsed())),
-            () = kill => Ok(cancelled_result(Termination::Killed, started.elapsed())),
-            () = timeout => Ok(cancelled_result(Termination::TimedOut, started.elapsed())),
         }
+    }
+}
+
+/// One detached command's job directory and the shell snippets that drive
+/// it. All snippets are single-line POSIX `sh` (ACA's shell is dash).
+struct Job {
+    dir: String,
+    sentinel: String,
+    window_secs: u64,
+}
+
+impl Job {
+    fn new() -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let id = format!("{nanos:x}-{:x}-{n:x}", process::id());
+        Self {
+            dir: format!("/tmp/.aca-exec/{id}"),
+            sentinel: format!("__ACA_EXEC_PENDING_{id}__"),
+            window_secs: WAIT_WINDOW_SECS,
+        }
+    }
+
+    /// Starts `cmd` detached, then waits for it (one window).
+    ///
+    /// `setsid` (when present — the ACA ubuntu image has it; a dev macOS
+    /// box doesn't) puts the command in its own process group (so
+    /// [`Self::kill_script`] can signal the whole tree) and `nohup` keeps it
+    /// alive after this exec call returns. The exit code is written to
+    /// `rc.tmp` and renamed to `rc`, so a reader never sees a partial file.
+    fn launch_script(&self, cmd: &str) -> String {
+        let d = shq(&self.dir);
+        let inner = format!(
+            r#"( {cmd} ) >"$0/out" 2>"$0/err" </dev/null; echo $? >"$0/rc.tmp"; mv "$0/rc.tmp" "$0/rc""#
+        );
+        format!(
+            "mkdir -p {d} || exit 255; S=; command -v setsid >/dev/null 2>&1 && S=setsid; nohup $S sh -c {inner} {d} </dev/null >/dev/null 2>&1 & echo $! >{d}/pid; {wait}",
+            inner = shq(&inner),
+            wait = self.wait_script(),
+        )
+    }
+
+    /// Waits up to [`WAIT_WINDOW_SECS`] for the command. Finished: replays
+    /// stdout/stderr, removes the job dir and exits with the command's own
+    /// exit code. Still running: prints the sentinel and exits 0. Lost (no
+    /// job dir, or its process gone without an exit code — e.g. the sandbox
+    /// restarted): exits 255 with a diagnostic on stderr.
+    fn wait_script(&self) -> String {
+        let d = shq(&self.dir);
+        format!(
+            "end=$(( $(date +%s) + {w} )); \
+             while [ ! -f {d}/rc ]; do \
+               if [ -f {d}/pid ] && ! kill -0 \"$(cat {d}/pid)\" 2>/dev/null; then sleep 1; [ -f {d}/rc ] || {{ echo 'aca-exec: detached command lost (no exit code)' >&2; exit 255; }}; fi; \
+               [ -d {d} ] || {{ echo 'aca-exec: job directory missing' >&2; exit 255; }}; \
+               [ \"$(date +%s)\" -ge \"$end\" ] && {{ printf '%s' {s}; exit 0; }}; \
+               sleep 0.2; \
+             done; \
+             cat {d}/out; cat {d}/err >&2; rc=$(cat {d}/rc); rm -rf {d}; exit \"$rc\"",
+            s = shq(&self.sentinel),
+            w = self.window_secs,
+        )
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+    }
+
+    /// Signals the detached process group and removes the job dir.
+    fn kill_script(&self, signal: &str) -> String {
+        let d = shq(&self.dir);
+        format!(
+            "if [ -f {d}/pid ]; then p=$(cat {d}/pid); kill -{signal} -- \"-$p\" 2>/dev/null || kill -{signal} \"$p\" 2>/dev/null; fi; rm -rf {d}; true"
+        )
+    }
+
+    fn is_pending(&self, stdout: &str, stderr: &str) -> bool {
+        stdout == self.sentinel && stderr.is_empty()
     }
 }
 
@@ -267,6 +404,11 @@ pub(crate) fn shq(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::process::{Command, Output};
+    use std::thread;
+    use std::{env, fs};
+
     use super::*;
 
     #[test]
@@ -414,5 +556,96 @@ mod tests {
             ExecResult::from_shell_status(Termination::Exited, Some(143), Duration::from_secs(0));
         assert_eq!(result.signal, Some(15), "128 + SIGTERM must decode to 15");
         assert_eq!(result.exit_code, Some(143), "the raw code stays intact");
+    }
+
+    // ---- detached-exec scripts, run through a real local `sh` ----
+
+    fn sh(script: &str) -> Output {
+        Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .expect("run sh")
+    }
+
+    fn test_job(window_secs: u64) -> Job {
+        let mut job = Job::new();
+        job.dir = format!(
+            "{}/aca-exec-test-{}",
+            env::temp_dir().display(),
+            job.sentinel
+        );
+        job.window_secs = window_secs;
+        job
+    }
+
+    #[test]
+    fn detached_short_command_finishes_in_one_call_with_its_exit_code() {
+        let job = test_job(30);
+        let out = sh(&job.launch_script("echo out; echo err >&2; exit 7"));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "out\n");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "err\n");
+        assert_eq!(out.status.code(), Some(7));
+        assert!(!job.is_pending("out\n", "err\n"));
+        assert!(!Path::new(&job.dir).exists(), "job dir must be removed");
+    }
+
+    #[test]
+    fn detached_long_command_reports_pending_then_completes_on_a_later_poll() {
+        let job = test_job(1);
+        let first = sh(&job.launch_script("sleep 3; echo late"));
+        assert_eq!(first.status.code(), Some(0));
+        assert!(job.is_pending(
+            &String::from_utf8_lossy(&first.stdout),
+            &String::from_utf8_lossy(&first.stderr)
+        ));
+        let mut polls = 0;
+        let done = loop {
+            let out = sh(&job.wait_script());
+            if !job.is_pending(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            ) {
+                break out;
+            }
+            polls += 1;
+            assert!(polls < 20, "never completed");
+        };
+        assert_eq!(String::from_utf8_lossy(&done.stdout), "late\n");
+        assert_eq!(done.status.code(), Some(0));
+    }
+
+    #[test]
+    fn kill_script_stops_the_detached_process_group() {
+        let job = test_job(1);
+        let first = sh(&job.launch_script("sleep 30; echo never"));
+        assert!(job.is_pending(
+            &String::from_utf8_lossy(&first.stdout),
+            &String::from_utf8_lossy(&first.stderr)
+        ));
+        let pid = fs::read_to_string(format!("{}/pid", job.dir))
+            .expect("pid")
+            .trim()
+            .to_owned();
+        sh(&job.kill_script("KILL"));
+        thread::sleep(Duration::from_millis(500));
+        let alive = sh(&format!("kill -0 {pid} 2>/dev/null"));
+        assert_ne!(alive.status.code(), Some(0), "process group still alive");
+        assert!(!Path::new(&job.dir).exists());
+    }
+
+    #[test]
+    fn wait_on_a_missing_job_fails_instead_of_hanging() {
+        let job = test_job(30);
+        let out = sh(&job.wait_script());
+        assert_eq!(out.status.code(), Some(255));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("aca-exec"));
+    }
+
+    #[test]
+    fn sentinel_requires_empty_stderr() {
+        let job = Job::new();
+        assert!(job.is_pending(&job.sentinel.clone(), ""));
+        assert!(!job.is_pending(&job.sentinel.clone(), "x"));
     }
 }
