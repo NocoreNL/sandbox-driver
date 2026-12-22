@@ -84,6 +84,15 @@ fn required_env(name: &str) -> anyhow::Result<String> {
     env::var(name).map_err(|_| anyhow::anyhow!("missing required environment variable {name}"))
 }
 
+/// An optional env var, falling back to `default` when unset or blank.
+fn env_or(name: &str, default: &str) -> String {
+    env::var(name)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_owned())
+}
+
 /// Splits a comma-separated env value into trimmed, non-empty domains.
 fn split_egress_allow(raw: &str) -> Vec<String> {
     raw.split(',')
@@ -152,9 +161,13 @@ impl AcaProvider {
             region: cfg.region,
         };
         let client = Arc::new(AcaClient::new(http, Arc::new(token), scope.clone()));
+        // Host-wide size overrides (the plugin env is the only per-host knob
+        // fabro passes a plugin): ACA_DEFAULT_CPU / ACA_DEFAULT_MEMORY, in
+        // ACA's own units (e.g. "4000m" / "8192Mi" = the XL tier). Per-spec
+        // resources and provider_config still win over these in `plan`.
         let defaults = AcaDefaults {
-            cpu: DEFAULT_CPU.into(),
-            memory: DEFAULT_MEMORY.into(),
+            cpu: env_or("ACA_DEFAULT_CPU", DEFAULT_CPU),
+            memory: env_or("ACA_DEFAULT_MEMORY", DEFAULT_MEMORY),
             disk_image: DEFAULT_DISK_IMAGE.into(),
             auto_suspend_secs: DEFAULT_AUTO_SUSPEND_SECS,
             egress_allow: cfg.egress_allow,
